@@ -1,0 +1,135 @@
+// Bounded map-only YAML facade. Core owns canonical parsing and scalar checks.
+import YamlConfig;
+
+fn ValidSegment(key:string)->bool {
+    if(key==""||key.Len()>256){return false;}
+    for i in 0..key.Len(){
+        const c=key.Substr(i,1);
+        if(!((c>="A"&&c<="Z")||(c>="a"&&c<="z")||(c>="0"&&c<="9")||c=="_"||c=="-")){return false;}
+    }
+    return true;
+}
+
+pub class Parsed {
+    Ok:bool;
+    Data:Map<string,string>;
+    Error:string;
+
+    fn Fail(code:string){
+        self.Ok=false;self.Error=code;self.Data.Clear();
+    }
+    fn Visit(value:json,prefix:string,depth:int32){
+        if(!self.Ok){return;}
+        if(depth>32){self.Fail("depth_limit");return;}
+        const kind=Json.Type(value);
+        if(kind=="object"){
+            const keys=Json.Keys(value);
+            if(keys.Len()==0&&prefix!=""){self.Fail("unsupported_empty_map");return;}
+            for i in 0..keys.Len(){
+                const key=keys[i];
+                if(!ValidSegment(key)){self.Fail("invalid_or_ambiguous_key");return;}
+                var full=key;if(prefix!=""){full=prefix+"."+key;}
+                if(!Json.Has(value,key)){self.Fail("invalid_key");return;}
+                self.Visit(Json.Get(value,key),full,depth+1);
+                if(!self.Ok){return;}
+            }
+            return;
+        }
+        if(prefix==""||kind=="array"){self.Fail("mapping_only");return;}
+        if(self.Data.Has(prefix)||self.Data.Len()>=4096){self.Fail("duplicate_or_item_limit");return;}
+        if(kind=="string"){self.Data.Set(prefix,Json.AsString(value));return;}
+        if(kind=="bool"||kind=="null"){self.Data.Set(prefix,Json.Stringify(value));return;}
+        self.Fail("unsupported_scalar");
+    }
+}
+pub class Dumped { Ok:bool; Text:string; Error:string; }
+
+fn Failure(error:string)->Parsed{return new Parsed{Ok:false,Data:Map.New(),Error:error};}
+fn EmptyInput(text:string)->bool{
+    const lines=text.Replace("\r\n","\n").Replace("\r","\n").Split("\n");
+    for i in 0..lines.Len(){
+        const line=lines[i].Trim();
+        if(line!=""&&!line.StartsWith("#")&&line!="---"&&line!="..."){return false;}
+    }
+    return true;
+}
+
+pub fn Parse(text:string)->Parsed {
+    if(text.Len()>1048576||text.AsBytes().Len()>1048576){return Failure("input_too_large");}
+    const checked=YamlConfig.try_parse_number_text(text,1048576,8192,32,4096);
+    if(!checked.ok){
+        if(checked.code=="expected_mapping_key"){return Failure("missing_colon_at_line:"+ToString(checked.line));}
+        return Failure(checked.code+"_at_line:"+ToString(checked.line));
+    }
+    const parsed=new Parsed{Ok:true,Data:Map.New(),Error:""};
+    if(Json.Type(checked.value)=="null"&&EmptyInput(text)){return parsed;}
+    parsed.Visit(checked.value,"",0);
+    return parsed;
+}
+
+pub fn Get(p:Parsed,key:string,fallback:string)->string {
+    if(!p.Ok||!p.Data.Has(key)){return fallback;}return p.Data.Get(key);
+}
+
+fn Indent(depth:int32)->string{
+    var out="";for i in 0..depth{out+="  ";}return out;
+}
+fn EncodeScalar(value:string)->string{
+    if(ValidSegment(value)&&!value.StartsWith("-")){
+        const first=value.Substr(0,1);
+        const low=value.ToLower();
+        if(((first>="A"&&first<="Z")||(first>="a"&&first<="z"))&&low!="true"&&low!="false"&&low!="null"){
+            return value;
+        }
+    }
+    return Json.Stringify(Json.FromString(value));
+}
+fn WriteFailure(code:string)->Dumped{return new Dumped{Ok:false,Text:"",Error:code};}
+
+pub fn DumpChecked(data:Map<string,string>,maximumBytes:int32)->Dumped{
+    if(maximumBytes<0||maximumBytes>1048576||data.Len()>4096){return WriteFailure("invalid_limits");}
+    // Json.Keys yields deterministic lexicographic ordering, independent of Map insertion.
+    const keys=data.Keys();
+    const order=Json.Object();
+    for i in 0..keys.Len(){Json.Put(order,keys[i],Json.FromBool(true));}
+    const sorted=Json.Keys(order);
+    const parts:List<string> = List.New();
+    var previous="";
+    var previousParts:[string]=[];
+    var remaining=maximumBytes;
+    var nodes:int32=0;
+    for i in 0..sorted.Len(){
+        const key=sorted[i];
+        if(previous!=""&&key.StartsWith(previous+".")){return WriteFailure("conflicting_path");}
+        const path=key.Split(".");
+        if(path.Len()==0||path.Len()>32){return WriteFailure("invalid_key");}
+        var prefix="";
+        for k in 0..path.Len(){
+            if(!ValidSegment(path[k])){return WriteFailure("invalid_key");}
+            if(k>0){prefix+=".";}prefix+=path[k];
+            if(k<path.Len()-1&&data.Has(prefix)){return WriteFailure("conflicting_path");}
+        }
+        var common:int32=0;
+        while(common<previousParts.Len()-1&&common<path.Len()-1&&previousParts[common]==path[common]){common+=1;}
+        var j=common;
+        while(j<path.Len()-1){
+            nodes+=1;if(nodes>4096){return WriteFailure("item_limit");}
+            const line=Indent(j)+path[j]+":\n";
+            const size=line.AsBytes().Len();
+            if(size>remaining){return WriteFailure("output_too_large");}
+            remaining-=size;parts.Push(line);j+=1;
+        }
+        nodes+=1;if(nodes>4096){return WriteFailure("item_limit");}
+        const value=data.Get(key);
+        if(value.Len()>8192||value.AsBytes().Len()>remaining){return WriteFailure("output_too_large");}
+        const line=Indent(path.Len()-1)+path[path.Len()-1]+": "+EncodeScalar(value)+"\n";
+        if(line.Len()-1>8192){return WriteFailure("line_too_long");}
+        const size=line.AsBytes().Len();
+        if(size>remaining){return WriteFailure("output_too_large");}
+        remaining-=size;parts.Push(line);
+        previous=key;previousParts=path;
+    }
+    return new Dumped{Ok:true,Text:parts.Join(""),Error:""};
+}
+
+pub fn DumpFlat(data:Map<string,string>)->string{return DumpChecked(data,1048576).Text;}

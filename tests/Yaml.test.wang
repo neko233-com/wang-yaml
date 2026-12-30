@@ -1,21 +1,55 @@
-import "../src/lib.wang" as yaml;
+import "../src/Yaml.wang" as YamlCodec;
 
 @Test
 fn parses_nested_maps_and_quotes(){
-    let text = "# config\nname: BlackEngine\nrender:\n  backend: metal\n  scale: 2\nwindow:\n  title: \"My Game #1\" # trailing\n";
-    let p = yaml.Parse(text);
+    const text = "# config\nname: BlackEngine\nrender:\n  backend: metal\n  scale: 2\nwindow:\n  title: \"My Game #1\" # trailing\n";
+    const p = YamlCodec.Parse(text);
     Assert(p.Ok);
-    AssertEq(yaml.Get(p, "name", ""), "BlackEngine");
-    AssertEq(yaml.Get(p, "render.backend", ""), "metal");
-    AssertEq(yaml.Get(p, "window.title", ""), "My Game #1");
-    AssertEq(yaml.Get(p, "missing", "fallback"), "fallback");
-    let dump = yaml.DumpFlat(p.Data);
+    AssertEq(YamlCodec.Get(p, "name", ""), "BlackEngine");
+    AssertEq(YamlCodec.Get(p, "render.backend", ""), "metal");
+    AssertEq(YamlCodec.Get(p, "window.title", ""), "My Game #1");
+    AssertEq(YamlCodec.Get(p, "missing", "fallback"), "fallback");
+    const dump = YamlCodec.DumpFlat(p.Data);
     Assert(dump.Contains("name: BlackEngine"));
 }
 
 @Test
 fn rejects_malformed_line(){
-    let p = yaml.Parse("valid: 1\nbroken\n");
+    const p = YamlCodec.Parse("valid: 1\nbroken\n");
     Assert(!p.Ok);
     Assert(p.Error.StartsWith("missing_colon"));
+}
+
+@Test
+fn StrictMapsExactScalarsAndRoundTrip() {
+    const y=YamlCodec.Parse(r#"root:
+  title: "a#b"
+  numeric: 9223372036854775808
+  bool: TRUE
+  literal: "TRUE"
+  empty: ""
+  nil: null
+  comment: "x:y"
+"#);
+    Assert(y.Ok);
+    AssertEq(YamlCodec.Get(y,"root.title",""),"a#b");
+    AssertEq(YamlCodec.Get(y,"root.numeric",""),"9223372036854775808");
+    AssertEq(YamlCodec.Get(y,"root.bool",""),"true");
+    AssertEq(YamlCodec.Get(y,"root.literal",""),"TRUE");
+    AssertEq(YamlCodec.Get(y,"root.empty","fallback"),"");
+    AssertEq(YamlCodec.Get(y,"root.nil",""),"null");
+    const dumped=YamlCodec.DumpChecked(y.Data,1024);Assert(dumped.Ok);
+    const back=YamlCodec.Parse(dumped.Text);Assert(back.Ok);
+    for key in y.Data.Keys(){AssertEq(YamlCodec.Get(back,key,"bad"),y.Data.Get(key));}
+    AssertEq(YamlCodec.DumpChecked(y.Data,1).Error,"output_too_large");
+}
+@Test
+fn RejectAmbiguousDuplicateAndUnsupportedMaps() {
+    for raw in ["a: 1\na: 2","a.b: 1\na:\n  b: 2","a: 1\n  b: 2","a: [1]","a:\n  - 1","a: &anchor 2","a: !tag value","a: \"unterminated","a: 1\n---\nb: 2","scalar"] {
+        const bad=YamlCodec.Parse(raw);Assert(!bad.Ok);AssertEq(bad.Data.Len(),0);
+    }
+    const data:Map<string,string> = Map.New();data.Set("a","x");data.Set("a-b","middle");data.Set("a.b","y");
+    AssertEq(YamlCodec.DumpChecked(data,100).Error,"conflicting_path");
+    const invalid:Map<string,string> = Map.New();invalid.Set("a\nb","x");
+    AssertEq(YamlCodec.DumpChecked(invalid,100).Error,"invalid_key");
 }
