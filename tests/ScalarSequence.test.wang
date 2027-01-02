@@ -1,0 +1,48 @@
+import "../src/Yaml.wang" as YamlCodec;
+
+fn Refused(result:YamlCodec.ScalarSequenceResult,error:string){
+    Assert(!result.Ok);AssertEq(result.Error,error);AssertEq(result.Count,0);
+    AssertEq(Json.Type(result.Data),"array");AssertEq(Json.Len(result.Data),0);
+}
+
+@Test
+fn ExactScalarSequencesAndOldMapBoundary(){
+    const text="meta:\n  values:\n    - 茶\n    - +42\n    - 4.20\n    - TRUE\n    - null\n    - 'TRUE'\n";
+    const y=YamlCodec.ReadScalarSequence(text,"meta.values",6);
+    Assert(y.Ok);AssertEq(y.Error,"");AssertEq(y.Count,6);AssertEq(Json.Len(y.Data),6);
+    AssertEq(Json.AsString(Json.Get(y.Data,"[0]")),"茶");
+    AssertEq(Json.Type(Json.Get(y.Data,"[1]")),"string");
+    AssertEq(Json.AsString(Json.Get(y.Data,"[1]")),"+42");
+    AssertEq(Json.AsString(Json.Get(y.Data,"[2]")),"4.20");
+    AssertEq(Json.Type(Json.Get(y.Data,"[3]")),"bool");Assert(Json.AsBool(Json.Get(y.Data,"[3]")));
+    AssertEq(Json.Type(Json.Get(y.Data,"[4]")),"null");
+    AssertEq(Json.AsString(Json.Get(y.Data,"[5]")),"TRUE");
+    const crlf=YamlCodec.ReadScalarSequence(text.Replace("\n","\r\n"),"meta.values",6);
+    Assert(crlf.Ok);AssertEq(Json.Stringify(crlf.Data),Json.Stringify(y.Data));
+    const root=YamlCodec.ReadScalarSequence("- one\r- false\n- 03","",3);
+    Assert(root.Ok);AssertEq(Json.AsString(Json.Get(root.Data,"[0]")),"one");
+    AssertEq(Json.Type(Json.Get(root.Data,"[1]")),"bool");AssertEq(Json.AsString(Json.Get(root.Data,"[2]")),"03");
+    const empty=YamlCodec.ReadScalarSequence("[]","",0);
+    Assert(empty.Ok);AssertEq(empty.Count,0);AssertEq(Json.Len(empty.Data),0);
+    const old=YamlCodec.Parse(text);
+    Assert(!old.Ok);AssertEq(old.Error,"mapping_only");AssertEq(old.Data.Len(),0);
+}
+
+@Test
+fn ScalarSequenceBoundsAndNoPartialValues(){
+    Refused(YamlCodec.ReadScalarSequence("- a","",-1),"invalid_limits");
+    Refused(YamlCodec.ReadScalarSequence("- a","",4097),"invalid_limits");
+    Refused(YamlCodec.ReadScalarSequence("- a\n- b","",1),"sequence_limit");
+    Refused(YamlCodec.ReadScalarSequence("a: []","a..b",1),"invalid_path");
+    Refused(YamlCodec.ReadScalarSequence("a: []","a[0]",1),"invalid_path");
+    Refused(YamlCodec.ReadScalarSequence("a: []","b",1),"missing_path");
+    Refused(YamlCodec.ReadScalarSequence("a: []","a.b",1),"mapping_required");
+    Refused(YamlCodec.ReadScalarSequence("a: value","a",1),"sequence_required");
+    Refused(YamlCodec.ReadScalarSequence("'a.b': []\na: []","a",1),"invalid_or_ambiguous_key");
+    Refused(YamlCodec.ReadScalarSequence("- a\n- []","",2),"unsupported_sequence_item");
+    Refused(YamlCodec.ReadScalarSequence("- a\n- \{\}","",2),"unsupported_sequence_item");
+    for raw in ["- a\n- &anchor b","- a\n- *alias","- a\n- !tag b","[a,b]","a: []\na: []"]{
+        const bad=YamlCodec.ReadScalarSequence(raw,"",4);
+        Assert(!bad.Ok);Assert(bad.Error!="");AssertEq(bad.Count,0);AssertEq(Json.Len(bad.Data),0);
+    }
+}

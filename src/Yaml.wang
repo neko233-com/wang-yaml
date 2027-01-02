@@ -133,3 +133,57 @@ pub fn DumpChecked(data:Map<string,string>,maximumBytes:int32)->Dumped{
 }
 
 pub fn DumpFlat(data:Map<string,string>)->string{return DumpChecked(data,1048576).Text;}
+
+
+// Opt-in bounded scalar sequence reader. It does not change Parse or Dump.
+// Numeric lexemes are strings, bool and null retain their JSON types.
+pub class ScalarSequenceResult {
+    Ok:bool;
+    Data:json;
+    Error:string;
+    Count:int32;
+}
+
+fn SequenceFailure(error:string)->ScalarSequenceResult {
+    return new ScalarSequenceResult{Ok:false,Data:Json.Array(),Error:error,Count:0};
+}
+
+// Empty keyPath selects a root sequence. Otherwise traverse exact safe ASCII
+// mapping segments; no array indexes, wildcard, literal dots or coercion.
+pub fn ReadScalarSequence(text:string,keyPath:string,maximumItems:int32)->ScalarSequenceResult {
+    if(maximumItems<0||maximumItems>4096){return SequenceFailure("invalid_limits");}
+    if(keyPath.Len()>8192){return SequenceFailure("invalid_path");}
+    var path:[string]=[];
+    if(keyPath!=""){
+        path=keyPath.Split(".");
+        if(path.Len()>32){return SequenceFailure("invalid_path");}
+        for i in 0..path.Len(){
+            if(!ValidSegment(path[i])){return SequenceFailure("invalid_path");}
+        }
+    }
+    if(text.Len()>1048576||text.AsBytes().Len()>1048576){return SequenceFailure("input_too_large");}
+    const checked=YamlConfig.try_parse_number_text(text,1048576,8192,32,4096);
+    if(!checked.ok){return SequenceFailure(checked.code+"_at_line:"+ToString(checked.line));}
+    var selected=checked.value;
+    for i in 0..path.Len(){
+        if(Json.Type(selected)!="object"){return SequenceFailure("mapping_required");}
+        const keys=Json.Keys(selected);
+        for j in 0..keys.Len(){
+            if(!ValidSegment(keys[j])){return SequenceFailure("invalid_or_ambiguous_key");}
+        }
+        const key=path[i];
+        if(!Json.Has(selected,key)){return SequenceFailure("missing_path");}
+        selected=Json.Get(selected,key);
+    }
+    if(Json.Type(selected)!="array"){return SequenceFailure("sequence_required");}
+    const count=Json.Len(selected);
+    if(count>maximumItems){return SequenceFailure("sequence_limit");}
+    const values=Json.Array();
+    for i in 0..count{
+        const item=Json.Get(selected,"["+ToString(i)+"]");
+        const kind=Json.Type(item);
+        if(kind!="string"&&kind!="bool"&&kind!="null"){return SequenceFailure("unsupported_sequence_item");}
+        Json.Push(values,item);
+    }
+    return new ScalarSequenceResult{Ok:true,Data:values,Error:"",Count:count};
+}
